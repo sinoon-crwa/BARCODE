@@ -33,6 +33,9 @@ class _ProductSearchSheetState extends State<ProductSearchSheet> {
   late final TextEditingController _controller;
   List<ProductInfo> _results = [];
 
+  /// 입력한 품번·바코드·색상·사이즈와 가장 비슷한 상품(옵션 단위). 누르면 바로 선택됩니다.
+  List<ProductInfo> _best = [];
+
   // null이면 검색 목록 화면, 값이 있으면 해당 품번의 색상/사이즈(변형) 선택 화면
   String? _selectedItemNo;
   List<ProductInfo> _variants = [];
@@ -53,6 +56,7 @@ class _ProductSearchSheetState extends State<ProductSearchSheet> {
 
   void _runSearch(String query) {
     setState(() {
+      _best = widget.lookupService.searchVariants(query, limit: 8);
       _results = widget.lookupService.searchItems(query);
     });
   }
@@ -99,7 +103,8 @@ class _ProductSearchSheetState extends State<ProductSearchSheet> {
         ),
         const SizedBox(height: 4),
         const Text(
-          '품번 또는 품명 일부를 입력하세요',
+          '품번·바코드·품명을 입력하세요. 색상(WHITE, 화이트)과 사이즈(M, FREE)를 '
+          '같이 쓰면 그 옵션을 바로 찾아요. 한두 글자 틀려도 비슷한 걸 보여줘요.',
           style: TextStyle(fontSize: 12, color: Colors.grey),
         ),
         const SizedBox(height: 12),
@@ -109,36 +114,66 @@ class _ProductSearchSheetState extends State<ProductSearchSheet> {
           textCapitalization: TextCapitalization.characters,
           decoration: const InputDecoration(
             prefixIcon: Icon(Icons.search),
-            hintText: '예: EW2A2BB001 또는 FACADE',
+            hintText: '예: SN2F2TT002 WHITE M',
             border: OutlineInputBorder(),
           ),
           onChanged: _runSearch,
         ),
         const SizedBox(height: 12),
         Expanded(
-          child: _results.isEmpty
+          child: _results.isEmpty && _best.isEmpty
               ? const Center(child: Text('검색 결과가 없습니다.'))
-              : ListView.separated(
+              : ListView(
                   controller: scrollController,
-                  itemCount: _results.length,
-                  separatorBuilder: (_, __) => const Divider(height: 1),
-                  itemBuilder: (context, index) {
-                    final item = _results[index];
-                    final variantCount =
-                        widget.lookupService.variantsForItemNo(item.itemNo).length;
-                    return ListTile(
-                      title: Text(item.name),
-                      subtitle: Text(
-                        '${item.itemNo}${variantCount > 1 ? '  ·  옵션 $variantCount개' : ''}',
+                  children: [
+                    if (_best.isNotEmpty) ...[
+                      _sectionTitle('가장 비슷한 상품 (색상·사이즈까지)'),
+                      for (final v in _best)
+                        ListTile(
+                          dense: true,
+                          isThreeLine: true,
+                          leading: const Icon(Icons.check_circle_outline),
+                          title: Text(
+                            v.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          subtitle: Text(
+                            v.variantLabel.isEmpty
+                                ? '${v.itemNo}\n바코드: ${v.barcode}'
+                                : '${v.itemNo} · ${v.variantLabel}\n바코드: ${v.barcode}',
+                          ),
+                          onTap: () => Navigator.pop(context, v),
+                        ),
+                      const Divider(),
+                    ],
+                    if (_results.isNotEmpty) _sectionTitle('품번 목록'),
+                    for (final item in _results)
+                      ListTile(
+                        title: Text(item.name),
+                        subtitle: Text(_itemSubtitle(item)),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => _pickItem(item),
                       ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => _pickItem(item),
-                    );
-                  },
+                  ],
                 ),
         ),
       ],
     );
+  }
+
+  Widget _sectionTitle(String text) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 8, 4, 4),
+        child: Text(
+          text,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey),
+        ),
+      );
+
+  String _itemSubtitle(ProductInfo item) {
+    final count = widget.lookupService.variantsForItemNo(item.itemNo).length;
+    return '${item.itemNo}${count > 1 ? '  ·  옵션 $count개' : ''}';
   }
 
   Widget _buildVariantView(ScrollController scrollController) {
