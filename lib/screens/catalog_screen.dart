@@ -48,7 +48,14 @@ class CatalogItem {
       ..write(' ')
       ..write(first.name.toUpperCase());
     for (final v in variants) {
-      if (v.hasColor && !colors.contains(v.color)) colors.add(v.color);
+      final colorLabel = v.colorLabel;
+      if (colorLabel.isNotEmpty && !colors.contains(colorLabel)) {
+        colors.add(colorLabel);
+        // 색상 이름(WHITE 등)으로도 검색되도록
+        key
+          ..write(' ')
+          ..write(colorLabel.toUpperCase());
+      }
       final size = v.sizeLabel.isNotEmpty ? v.sizeLabel : v.size;
       if (size.isNotEmpty && !sizes.contains(size)) sizes.add(size);
       final barcode = v.barcode.toUpperCase();
@@ -154,10 +161,16 @@ class _CatalogScreenState extends State<CatalogScreen> {
     try {
       final raw = await rootBundle.loadString(_assetPath);
       final data = await compute(_decodeProducts, raw);
+      // 추가 상품 파일(새로 나온 상품)도 함께 보여줍니다.
+      for (final e in await ProductLookupService.loadExtraProducts()) {
+        if (e is Map) data.add(Map<String, dynamic>.from(e));
+      }
       final groups = <String, List<ProductInfo>>{};
+      final seenBarcodes = <String>{};
       for (final m in data) {
         final p0 = ProductInfo.fromJson(m);
         if (p0.barcode.isEmpty || p0.itemNo.isEmpty) continue;
+        if (!seenBarcodes.add(p0.barcode.toUpperCase())) continue;
         // 스캔 쪽과 같은 상품 정보를 쓰도록 맞춥니다.
         final same = widget.productLookup.findExactBarcode(p0.barcode);
         final p = (same != null && same.barcode == p0.barcode) ? same : p0;
