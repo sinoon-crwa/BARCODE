@@ -48,6 +48,7 @@ List<List<double>> pickCodeLineRects(List<OcrLine> lines, {int maxLines = 2}) {
 /// - `path`: 찍은 사진 파일 경로
 /// - `outDir`: 조각 이미지를 저장할 폴더
 /// - `rects`: [pickCodeLineRects]로 고른 줄 위치들
+/// - `rotate`: true면 사진 전체를 90도/270도 돌린 것도 만듭니다(옆으로 누운 라벨)
 Future<List<String>> makeRecognitionCrops(Map<String, dynamic> args) async {
   final path = args['path'] as String;
   final outDir = args['outDir'] as String;
@@ -141,5 +142,68 @@ Future<List<String>> makeRecognitionCrops(Map<String, dynamic> args) async {
     }
   }
 
+  // 3) 옆으로 누운 라벨: 품번 같은 글자를 전혀 못 찾았을 때만, 사진 전체를
+  //    90도/270도 돌려서도 읽어봅니다(라벨을 가로로 들고 찍은 경우).
+  if (args['rotate'] == true) {
+    var small = photo;
+    if (math.max(w, h) > 2400) {
+      small = w >= h
+          ? img.copyResize(photo, width: 2400)
+          : img.copyResize(photo, height: 2400);
+    }
+    for (final angle in const [90, 270]) {
+      await save(img.copyRotate(small, angle: angle));
+    }
+  }
+
   return outputs;
+}
+
+/// 촬영 가이드 사각형 부분만 잘라서 파일로 저장하고 그 경로를 돌려줍니다
+/// (못 자르면 빈 문자열). 사각형 밖의 세탁 표시·주소·옆 라벨 글자가 섞이지
+/// 않고, 작은 글자는 키워서 읽기 쉽게 합니다. `compute`로 호출합니다.
+///
+/// [args]:
+/// - `path`: 찍은 사진 파일 경로
+/// - `outDir`: 잘라낸 사진을 저장할 폴더
+/// - `rect`: 가이드 사각형 [left, top, width, height] (화면 대비 0~1 비율)
+/// - `margin`: 사각형 바깥으로 더 잘라둘 여유(비율, 화면과 사진의 비율 차이 대비)
+Future<String> cropToGuide(Map<String, dynamic> args) async {
+  final path = args['path'] as String;
+  final outDir = args['outDir'] as String;
+  final r = (args['rect'] as List).map((v) => (v as num).toDouble()).toList();
+  final margin = ((args['margin'] ?? 0.04) as num).toDouble();
+
+  final bytes = await File(path).readAsBytes();
+  final decoded = img.decodeJpg(bytes);
+  if (decoded == null) return '';
+  final orientation = decoded.exif.imageIfd.orientation;
+  final photo = (orientation == null || orientation == 1)
+      ? decoded
+      : img.bakeOrientation(decoded);
+  final w = photo.width;
+  final h = photo.height;
+
+  final x0 = (math.max(0.0, r[0] - margin) * w).round();
+  final y0 = (math.max(0.0, r[1] - margin) * h).round();
+  final x1 = (math.min(1.0, r[0] + r[2] + margin) * w).round();
+  final y1 = (math.min(1.0, r[1] + r[3] + margin) * h).round();
+  final cropW = x1 - x0;
+  final cropH = y1 - y0;
+  if (cropW < 16 || cropH < 16) return '';
+
+  var crop = img.copyCrop(photo, x: x0, y: y0, width: cropW, height: cropH);
+  // 잘라낸 부분이 작으면 긴 변이 약 1600픽셀이 되도록 키웁니다(최대 2배).
+  final longSide = math.max(cropW, cropH);
+  if (longSide < 1400) {
+    final scale = math.min(2.0, 1600 / longSide);
+    crop = img.copyResize(
+      crop,
+      width: (cropW * scale).round(),
+      interpolation: img.Interpolation.cubic,
+    );
+  }
+  final out = '$outDir/sinoon_guide_${DateTime.now().microsecondsSinceEpoch}.jpg';
+  await File(out).writeAsBytes(img.encodeJpg(crop, quality: 95));
+  return out;
 }
