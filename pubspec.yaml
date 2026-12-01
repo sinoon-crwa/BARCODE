@@ -51,5 +51,3 @@ flutter:
   # 상품바코드조회.xlsx를 변환한 상품 마스터 데이터 (오프라인 조회용)
   assets:
     - assets/product_barcodes.json
-    # 새로 나온 상품을 붙여넣어 더하는 작은 파일(위 파일은 그대로 두고 여기만 추가)
-    - assets/product_barcodes_extra.json
