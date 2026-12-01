@@ -11,6 +11,7 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
         InputImageFormat,
         InputImageFormatValue,
         InputImageMetadata,
+        InputImageRotation,
         InputImageRotationValue;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -123,6 +124,23 @@ class _ScanScreenState extends State<ScanScreen> {
   /// 화면을 탭해서 초점을 고정했는지(가까이서 찍을 때 초점이 왔다갔다 하는 것 방지)
   bool _focusLocked = false;
 
+  // ---- 촬영 가이드(사각형) ----
+  /// 켜져 있으면 화면 가운데 사각형 안의 글자만 읽습니다(마지막 설정을 기억).
+  static const _guidePrefKey = 'scan_guide_enabled';
+  bool _guideEnabled = true;
+
+  /// 가이드 사각형 위치(카메라 화면 대비 0~1 비율). 품번·색상·사이즈
+  /// 세 줄이 들어갈 만한 가로로 긴 사각형입니다.
+  static const Rect _guideRect = Rect.fromLTWH(0.08, 0.27, 0.84, 0.30);
+
+  /// 실제로 글자를 남기는 범위(사각형보다 조금 넓게: 손떨림·비율 차이 대비)
+  static final Rect _guideRegion = Rect.fromLTRB(
+    _guideRect.left - 0.04,
+    _guideRect.top - 0.04,
+    _guideRect.right + 0.04,
+    _guideRect.bottom + 0.04,
+  );
+
   static const Map<DeviceOrientation, int> _deviceOrientationDegrees = {
     DeviceOrientation.portraitUp: 0,
     DeviceOrientation.landscapeLeft: 90,
@@ -134,6 +152,7 @@ class _ScanScreenState extends State<ScanScreen> {
   void initState() {
     super.initState();
     _loadContinuousMode();
+    _loadGuideEnabled();
     // 목록 화면에 떠 있던 "방금 추가한 상품" 알림은 다음 코드를 찍으러
     // 들어오면 닫습니다(카메라 화면을 가리지 않도록).
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -184,6 +203,29 @@ class _ScanScreenState extends State<ScanScreen> {
     } catch (_) {
       // 설정을 못 읽어도 기본값(일반 모드)으로 동작합니다.
     }
+  }
+
+  Future<void> _loadGuideEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getBool(_guidePrefKey) ?? true;
+      if (mounted) setState(() => _guideEnabled = saved);
+    } catch (_) {}
+  }
+
+  Future<void> _toggleGuide() async {
+    final value = !_guideEnabled;
+    setState(() {
+      _guideEnabled = value;
+      _liveHint = null;
+      _livePicks = null;
+    });
+    _resetUnsure();
+    _liveWindow.clear();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_guidePrefKey, value);
+    } catch (_) {}
   }
 
   Future<void> _setContinuousMode(bool value) async {
@@ -335,8 +377,22 @@ class _ScanScreenState extends State<ScanScreen> {
 
     final input = _toInputImage(image);
     if (input == null) return;
+    // 가이드가 켜져 있으면 사각형 안의 글자만 씁니다. 글자 위치는 똑바로 세운
+    // 화면 기준이라, 옆으로 돌아간 카메라 영상이면 가로·세로를 바꿔서 계산합니다.
+    final rotation = input.metadata?.rotation;
+    final sideways = rotation == InputImageRotation.rotation90deg ||
+        rotation == InputImageRotation.rotation270deg;
+    final upright = sideways
+        ? Size(image.height.toDouble(), image.width.toDouble())
+        : Size(image.width.toDouble(), image.height.toDouble());
     _liveBusy = true;
-    _ocrService.recognizeInput(input).then((result) {
+    _ocrService
+        .recognizeInput(
+      input,
+      region: _guideEnabled ? _guideRegion : null,
+      imageSize: upright,
+    )
+        .then((result) {
       if (!mounted || _isProcessing || !_liveEnabled) return;
       _handleLiveResult(result);
     }).catchError((_) {}).whenComplete(() {
@@ -348,11 +404,12 @@ class _ScanScreenState extends State<ScanScreen> {
     final lookup = widget.productLookup;
     final match = lookup.attemptAutoMatch(result.tokens, withSuggestions: false);
 
-    // 자동으로 바로 넣는 건 확실한 것만: 바코드가 정확히 일치하거나, 예전에
-    // 두 번 이상 확인해준 기록과 똑같이 읽힌 경우만 셉니다.
+    // 자동으로 바로 넣는 건 확실한 것만: 바코드가 정확히 일치하거나, 케어라벨의
+    // 품번·색상·사이즈가 모두 하나로 정해졌거나, 예전에 두 번 이상 확인해준
+    // 기록과 똑같이 읽힌 경우만 셉니다.
     String? barcode;
     if (match.isMatched &&
-        (match.confidence == MatchConfidence.exact ||
+        (_isSure(match) ||
             (match.confidence == MatchConfidence.learned &&
                 match.learnedCount >= 2))) {
       barcode = match.product!.barcode;
@@ -678,13 +735,54 @@ class _ScanScreenState extends State<ScanScreen> {
   /// 한 장 찍어서 글자를 읽고, 찍은 사진 파일은 바로 지웁니다.
   Future<OcrResult> _takeAndRecognize() async {
     final XFile picture = await _controller.takePicture();
+    String? tmp;
     try {
-      return await _ocrService.recognize(File(picture.path));
+      final (r, _, t) = await _readPhoto(picture.path);
+      tmp = t;
+      return r;
     } finally {
-      try {
-        await File(picture.path).delete();
-      } catch (_) {}
+      for (final f in [picture.path, tmp]) {
+        if (f == null) continue;
+        try {
+          await File(f).delete();
+        } catch (_) {}
+      }
     }
+  }
+
+  /// 가이드가 켜져 있으면 찍은 사진에서 가이드 사각형 부분만 잘라 저장하고
+  /// 그 경로를 돌려줍니다(꺼져 있거나 못 자르면 null).
+  Future<String?> _cropGuide(String photoPath) async {
+    if (!_guideEnabled) return null;
+    try {
+      final out = await compute(cropToGuide, <String, dynamic>{
+        'path': photoPath,
+        'outDir': File(photoPath).parent.path,
+        'rect': <double>[
+          _guideRect.left,
+          _guideRect.top,
+          _guideRect.width,
+          _guideRect.height,
+        ],
+        'margin': 0.04,
+      });
+      return out.isEmpty ? null : out;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 사진 한 장 읽기: 가이드 사각형 부분을 먼저 읽고, 거기서 코드 같은 글자를
+  /// 못 찾으면(사각형 밖에 라벨이 있었으면) 사진 전체를 읽습니다.
+  /// 돌려주는 값: (읽은 결과, 실제로 읽은 사진 경로, 나중에 지울 임시 파일)
+  Future<(OcrResult, String, String?)> _readPhoto(String photoPath) async {
+    final cropPath = await _cropGuide(photoPath);
+    if (cropPath != null) {
+      final r = await _ocrService.recognize(File(cropPath));
+      if (r.candidates.isNotEmpty) return (r, cropPath, cropPath);
+    }
+    final r = await _ocrService.recognize(File(photoPath));
+    return (r, photoPath, cropPath);
   }
 
   /// 여러 장에서 읽은 글자를 합칩니다. 장마다 다른 글자가 제대로 읽히는
@@ -713,27 +811,37 @@ class _ScanScreenState extends State<ScanScreen> {
     _lastScanTokens = const [];
 
     String? firstPhotoPath;
+    String? guideCropPath;
     try {
       await _initializeControllerFuture;
       await _stopLive(); // 사진을 찍는 동안에는 라이브 인식을 멈춥니다.
       final firstPhoto = await _controller.takePicture();
       firstPhotoPath = firstPhoto.path;
-      var result = await _ocrService.recognize(File(firstPhoto.path));
+      // 가이드가 켜져 있으면 사각형 부분만 잘라서 먼저 읽습니다.
+      final (firstResult, readPath, tmp) = await _readPhoto(firstPhoto.path);
+      guideCropPath = tmp;
+      var result = firstResult;
       if (!mounted) return;
       var autoMatch = widget.productLookup.attemptAutoMatch(result.tokens);
 
       // 2단계 "자세히 읽기": 바코드가 정확히 맞지 않으면, 방금 찍은 고해상도
       // 사진에서 코드가 있는 줄(과 화면 가운데)을 잘라 크게 키우고 대비를
       // 높여 다시 읽습니다. 새로 찍는 게 아니라서 라벨을 움직여도 괜찮아요.
-      if (autoMatch.confidence != MatchConfidence.exact) {
+      if (!_isSure(autoMatch)) {
         setState(() => _statusText = '자세히 읽는 중...');
-        final precise = await _preciseRecognize(firstPhoto.path, result);
+        // 품번 같은 글자를 전혀 못 찾았으면 라벨이 옆으로 누워 있을 수 있어서
+        // 사진을 돌려서도 읽어봅니다.
+        final precise = await _preciseRecognize(
+          readPath,
+          result,
+          tryRotated: !autoMatch.isMatched && !autoMatch.isAmbiguous,
+        );
         if (!mounted) return;
         if (precise != null) {
           final preciseMatch =
               widget.productLookup.attemptAutoMatch(precise.tokens);
           result = _mergeOcr(result, precise);
-          if (preciseMatch.confidence == MatchConfidence.exact) {
+          if (_isSure(preciseMatch)) {
             autoMatch = preciseMatch;
           } else {
             final merged = widget.productLookup.attemptAutoMatch(result.tokens);
@@ -765,11 +873,9 @@ class _ScanScreenState extends State<ScanScreen> {
       }
       if (mounted) setState(() => _statusText = null);
       // 바코드가 정확히 읽혔으면 바로잡을 게 없으니 기억하지 않습니다.
-      _lastScanTokens = autoMatch.confidence == MatchConfidence.exact
-          ? const []
-          : result.tokens;
+      _lastScanTokens = _isSure(autoMatch) ? const [] : result.tokens;
 
-      final sureEnough = autoMatch.confidence == MatchConfidence.exact ||
+      final sureEnough = _isSure(autoMatch) ||
           (autoMatch.confidence == MatchConfidence.learned &&
               autoMatch.learnedCount >= 2);
       if (autoMatch.isMatched) {
@@ -780,6 +886,17 @@ class _ScanScreenState extends State<ScanScreen> {
         } else {
           _showMatchConfirmDialog(autoMatch, result);
         }
+      } else if (autoMatch.isAmbiguous &&
+          widget.productLookup.variantsForItemNo(autoMatch.matchedFrom).isEmpty) {
+        // 케어라벨에서 품번(10자리)은 읽었지만 색상/사이즈가 덜 읽힌 경우:
+        // 남은 옵션(색상·사이즈)을 바로 골라서 추가할 수 있게 보여줍니다.
+        _showCandidatePicker(
+          result,
+          suggestions: autoMatch.ambiguousVariants
+              .take(30)
+              .map((p) => ProductSuggestion(p, 0))
+              .toList(),
+        );
       } else if (autoMatch.isAmbiguous) {
         // 품번은 정확히 인식됐지만 색상/사이즈까지는 특정하지 못한 경우:
         // 바로 옵션 선택 화면을 띄워줍니다.
@@ -797,9 +914,10 @@ class _ScanScreenState extends State<ScanScreen> {
         SnackBar(content: Text('인식 중 오류가 발생했습니다: $e')),
       );
     } finally {
-      if (firstPhotoPath != null) {
+      for (final f in [firstPhotoPath, guideCropPath]) {
+        if (f == null) continue;
         try {
-          await File(firstPhotoPath).delete();
+          await File(f).delete();
         } catch (_) {}
       }
       if (mounted) {
@@ -812,11 +930,20 @@ class _ScanScreenState extends State<ScanScreen> {
     }
   }
 
+  /// 바코드가 정확히 일치했거나, 케어라벨의 품번·색상·사이즈가 모두 정확히
+  /// 읽혀 하나로 정해진 경우(확인 없이 넣어도 될 만큼 확실함)
+  bool _isSure(MatchResult m) =>
+      m.isMatched &&
+      (m.confidence == MatchConfidence.exact ||
+          m.confidence == MatchConfidence.label);
+
   /// 매칭 결과의 믿을 만한 정도(클수록 좋음). 여러 결과 중 나은 쪽을 고를 때 사용.
   int _matchRank(MatchResult m) {
     if (m.isMatched) {
       switch (m.confidence) {
         case MatchConfidence.exact:
+          return 5;
+        case MatchConfidence.label:
           return 5;
         case MatchConfidence.components:
           return 4;
@@ -834,7 +961,11 @@ class _ScanScreenState extends State<ScanScreen> {
 
   /// 사진에서 코드 부분만 잘라 크게 키워 다시 읽습니다(자세히 읽기).
   /// 조각마다 읽은 글자를 합쳐서 돌려주고, 실패하면 null.
-  Future<OcrResult?> _preciseRecognize(String photoPath, OcrResult first) async {
+  Future<OcrResult?> _preciseRecognize(
+    String photoPath,
+    OcrResult first, {
+    bool tryRotated = false,
+  }) async {
     List<String> crops = const [];
     try {
       final rects = pickCodeLineRects(first.lines);
@@ -842,14 +973,16 @@ class _ScanScreenState extends State<ScanScreen> {
         'path': photoPath,
         'outDir': File(photoPath).parent.path,
         'rects': rects,
+        'rotate': tryRotated,
       });
       OcrResult? merged;
       for (final cropPath in crops) {
         final r = await _ocrService.recognize(File(cropPath));
         merged = merged == null ? r : _mergeOcr(merged, r);
-        // 이 조각에서 바코드가 정확히 읽혔으면 더 볼 필요가 없습니다.
-        if (widget.productLookup.attemptAutoMatch(r.tokens).confidence ==
-            MatchConfidence.exact) {
+        // 이 조각에서 바코드(또는 라벨의 품번·색상·사이즈)가 정확히 읽혔으면
+        // 더 볼 필요가 없습니다.
+        if (_isSure(widget.productLookup
+            .attemptAutoMatch(r.tokens, withSuggestions: false))) {
           break;
         }
       }
@@ -869,6 +1002,8 @@ class _ScanScreenState extends State<ScanScreen> {
     switch (c) {
       case MatchConfidence.exact:
         return '바코드 일치';
+      case MatchConfidence.label:
+        return '라벨의 품번·색상·사이즈로 인식';
       case MatchConfidence.fuzzy:
         return '근사 일치 (오인식 보정)';
       case MatchConfidence.components:
@@ -1287,8 +1422,16 @@ class _ScanScreenState extends State<ScanScreen> {
       if (_livePicks != null) {
         return '$session글자가 정확히 안 읽혀요. 아래에서 맞는 상품을 골라주세요';
       }
+      if (_guideEnabled) {
+        return '$session품번·색상·사이즈 줄을 사각형 안에 맞춰 비추면 자동으로 읽어요'
+            '\n(탭하면 초점 고정, 2초 넘게 안 읽히면 후보가 떠요)$reading';
+      }
       return '$session라벨의 코드를 비추면 자동으로 읽어요'
           '\n(코드를 탭하면 초점이 고정돼요. 2초 넘게 안 읽히면 후보가 떠요)$reading';
+    }
+    if (_guideEnabled) {
+      return '$session품번·색상·사이즈 줄을 사각형 안에 맞추고 촬영하세요'
+          '\n(탭하면 초점, 너무 가까우면 흐려지니 2x로 조금 떨어져서 찍어보세요)';
     }
     return '$session케어라벨의 코드가 화면 중앙에 크고 선명하게 보이도록 촬영하세요'
         '\n(코드를 탭하면 초점, 너무 가까우면 흐려지니 2x로 조금 떨어져서 찍어보세요)';
@@ -1355,6 +1498,11 @@ class _ScanScreenState extends State<ScanScreen> {
             onChanged: _setContinuousMode,
           ),
           IconButton(
+            icon: Icon(_guideEnabled ? Icons.crop_free : Icons.fullscreen),
+            tooltip: _guideEnabled ? '촬영 가이드 끄기(화면 전체 읽기)' : '촬영 가이드 켜기',
+            onPressed: _toggleGuide,
+          ),
+          IconButton(
             icon: Icon(
               _liveEnabled ? Icons.center_focus_strong : Icons.center_focus_weak,
             ),
@@ -1409,6 +1557,44 @@ class _ScanScreenState extends State<ScanScreen> {
                   );
                 },
               ),
+              if (_guideEnabled)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: CustomPaint(
+                      painter: _GuidePainter(
+                        _guideRect,
+                        // 무언가 읽히는 중이면 모서리를 초록색으로
+                        reading: _liveHint != null,
+                      ),
+                    ),
+                  ),
+                ),
+              if (_guideEnabled)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: LayoutBuilder(
+                      builder: (context, c) => Stack(
+                        children: [
+                          Positioned(
+                            left: _guideRect.left * c.maxWidth,
+                            width: _guideRect.width * c.maxWidth,
+                            top: _guideRect.top * c.maxHeight - 26,
+                            child: const Text(
+                              '품번 · 색상 · 사이즈',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                shadows: [Shadow(blurRadius: 4)],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               if (_focusPoint != null)
                 Positioned(
                   left: _focusPoint!.dx - 32,
@@ -1551,6 +1737,70 @@ class _ScanScreenState extends State<ScanScreen> {
       ),
     );
   }
+}
+
+/// 촬영 가이드: 사각형 밖은 어둡게, 사각형 테두리와 네 모서리를 그립니다.
+class _GuidePainter extends CustomPainter {
+  final Rect rel; // 0~1 비율
+  final bool reading;
+
+  _GuidePainter(this.rel, {this.reading = false});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Rect.fromLTWH(
+      rel.left * size.width,
+      rel.top * size.height,
+      rel.width * size.width,
+      rel.height * size.height,
+    );
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(14));
+
+    // 사각형 밖 어둡게
+    final mask = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(Offset.zero & size)
+      ..addRRect(rrect);
+    canvas.drawPath(mask, Paint()..color = Colors.black.withOpacity(0.45));
+
+    // 얇은 테두리
+    canvas.drawRRect(
+      rrect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5
+        ..color = Colors.white70,
+    );
+
+    // 네 모서리 굵게
+    final corner = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4
+      ..strokeCap = StrokeCap.round
+      ..color = reading ? Colors.greenAccent : Colors.white;
+    const len = 26.0;
+    final l = rect.left, t = rect.top, r = rect.right, b = rect.bottom;
+    canvas.drawPath(
+      Path()
+        ..moveTo(l, t + len)
+        ..lineTo(l, t)
+        ..lineTo(l + len, t)
+        ..moveTo(r - len, t)
+        ..lineTo(r, t)
+        ..lineTo(r, t + len)
+        ..moveTo(r, b - len)
+        ..lineTo(r, b)
+        ..lineTo(r - len, b)
+        ..moveTo(l + len, b)
+        ..lineTo(l, b)
+        ..lineTo(l, b - len),
+      corner,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _GuidePainter old) =>
+      old.rel != rel || old.reading != reading;
 }
 
 /// 라이브 인식에서 여러 화면에 걸쳐 모은 후보 상품 1개의 점수
