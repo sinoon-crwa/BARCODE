@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' show Rect, Size;
 
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
@@ -53,17 +54,36 @@ class OcrService {
       recognizeInput(InputImage.fromFile(imageFile));
 
   /// 사진 파일이 아니라 카메라 미리보기 화면(라이브 인식)을 바로 읽을 때 사용합니다.
-  Future<OcrResult> recognizeInput(InputImage inputImage) async {
+  ///
+  /// [region]을 주면(0~1 비율, 똑바로 세운 화면 기준) 그 사각형 안에 있는
+  /// 글줄만 씁니다(촬영 가이드 사각형 밖의 세탁 표시·주소·다른 라벨 글자는
+  /// 버려서 엉뚱한 글자와 섞이지 않도록). [imageSize]는 똑바로 세운 화면의
+  /// 픽셀 크기입니다.
+  Future<OcrResult> recognizeInput(
+    InputImage inputImage, {
+    Rect? region,
+    Size? imageSize,
+  }) async {
     final RecognizedText recognizedText =
         await _recognizer.processImage(inputImage);
 
-    final tokens = _extractTokens(recognizedText.text);
-    final candidates = _selectCandidates(tokens);
+    Rect? keep;
+    if (region != null && imageSize != null && imageSize.width > 0 && imageSize.height > 0) {
+      keep = Rect.fromLTRB(
+        region.left * imageSize.width,
+        region.top * imageSize.height,
+        region.right * imageSize.width,
+        region.bottom * imageSize.height,
+      );
+    }
 
+    final keptText = StringBuffer();
     final lines = <OcrLine>[];
     for (final block in recognizedText.blocks) {
       for (final line in block.lines) {
         final box = line.boundingBox;
+        if (keep != null && !keep.contains(box.center)) continue;
+        keptText.writeln(line.text);
         lines.add(OcrLine(
           text: line.text,
           left: box.left,
@@ -74,8 +94,12 @@ class OcrService {
       }
     }
 
+    final text = keep == null ? recognizedText.text : keptText.toString();
+    final tokens = _extractTokens(text);
+    final candidates = _selectCandidates(tokens);
+
     return OcrResult(
-      fullText: recognizedText.text,
+      fullText: text,
       tokens: tokens,
       candidates: candidates,
       lines: lines,
