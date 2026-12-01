@@ -41,10 +41,23 @@ class ProductInfo {
   /// 색상이 없는(단일 색상) 상품인지 여부
   bool get hasColor => color.isNotEmpty && color != '-';
 
+  /// 화면에 보여줄 색상. 색상 칸이 있으면 그 코드(예: GR), 품번 4번째 글자가
+  /// A~F라서 품번 끝에 색상 코드가 붙어 있는 상품(예: SN2F2TT002WH)은
+  /// 상품명 괄호 안 색상(예: White)을 씁니다.
+  String get colorLabel {
+    if (hasColor) return color;
+    final ik = itemNo.toUpperCase();
+    if (ik.length != 12 || !RegExp(r'^[A-Z]{2}$').hasMatch(ik.substring(10))) return '';
+    final names = RegExp(r'\(([^()]+)\)').allMatches(name).toList();
+    if (names.isEmpty) return ik.substring(10);
+    return (names.last.group(1) ?? '').trim();
+  }
+
   /// 목록/다이얼로그에 보여줄 한 줄 요약
   String get variantLabel {
     final parts = <String>[];
-    if (hasColor) parts.add(color);
+    final c = colorLabel;
+    if (c.isNotEmpty) parts.add(c);
     if (sizeLabel.isNotEmpty) parts.add(sizeLabel);
     return parts.isEmpty ? '' : parts.join(' / ');
   }
